@@ -1,0 +1,273 @@
+version: '3.8'
+
+networks:
+  backend_net:
+    driver: overlay #  Obligatore sur swarm car crée un réseau virtuel chiffré qui s'étend sur tous les nœuds du cluster
+    attachable: true
+
+volumes:
+  db_b2b_primary_data:  # les données seront pas perdu s postgre redémarre
+  db_b2b_replica_data:
+  db_b2c_primary_data:
+  db_b2c_replica_data:
+  grafana_data:
+services:
+
+  # ─────────────────────────────────────────────
+  # TRAEFIK — Load Balancer et reverse proxy
+  # ─────────────────────────────────────────────
+  traefik:
+    image: traefik:v2.11
+    command:
+      - "--api.insecure=true"
+      - "--providers.docker=true"                      
+      - "--providers.docker.swarmMode=true"            # Pour que Traefik lis les services
+      - "--providers.docker.exposedbydefault=false" # seuls les services avec traefik.enable=true sont exposés
+      - "--providers.docker.network=monapp_backend_net" # Précise sur quel réseau Traefik doit joindre les services backends
+      - "--entrypoints.web.address=:80" # Déclare le port
+    ports:
+      - "80:80"       # Trafic HTTP
+      - "8080:8080"   # Port Dashboard Traefik
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro  # Traefik lit la config Swarm
+    networks:
+      - backend_net
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager   # Traefik ce lance sur le manager 
+
+  # ─────────────────────────────────────────────
+  # FRONT — Nginx avec labels Traefik
+  # ─────────────────────────────────────────────
+  front:
+    image: registry.gitlab.com/ali.boukkouri/swarm-site/front:latest 
+    networks:
+      - backend_net
+    deploy:
+      replicas: 2
+      placement:
+        constraints:
+          - node.role == worker
+      update_config:
+        parallelism: 1
+        delay: 10s
+      restart_policy:
+        condition: on-failure
+      labels:
+        - "traefik.enable=true"
+        - "traefik.http.routers.front.rule=PathPrefix(`/`)"         # Toutes les requêtes → front
+        - "traefik.http.routers.front.priority=1"                   # Priorité basse (le back a priorité sur /api)
+        - "traefik.http.services.front.loadbalancer.server.port=80" # Port du conteneur front
+
+  # ─────────────────────────────────────────────
+  # BACK — Node.js avec labels Traefik
+  # ─────────────────────────────────────────────
+  back:
+    image: registry.gitlab.com/ali.boukkouri/swarm-site/back:latest
+    networks:
+      - backend_net
+    environment:
+      - DB_B2B_HOST=db-b2b-primary
+      - DB_B2B_PORT=5432
+      - DB_B2B_USER=b2b_user
+      - DB_B2B_PASS=b2b_pass
+      - DB_B2B_NAME=b2b_db
+      - DB_B2C_HOST=db-b2c-primary
+      - DB_B2C_PORT=5432
+      - DB_B2C_USER=b2c_user
+      - DB_B2C_PASS=b2c_pass
+      - DB_B2C_NAME=b2c_db
+    deploy:
+      replicas: 2
+      placement:
+        constraints:
+          - node.role == worker # ce lance sur le worker
+      update_config:
+        parallelism: 1
+        delay: 10s
+      restart_policy:
+        condition: on-failure
+      labels:
+        - "traefik.enable=true"
+        - "traefik.http.routers.back.rule=PathPrefix(`/api`)"         # /api/* → back
+        - "traefik.http.routers.back.priority=10"                     # Priorité haute (passe avant le front)
+        - "traefik.http.services.back.loadbalancer.server.port=3000"  # Port du conteneur back
+
+  # ─────────────────────────────────────────────
+  # BDD B2B PRIMARY
+  # ─────────────────────────────────────────────
+  db-b2b-primary:
+    image: bitnamilegacy/postgresql-repmgr:16-debian-12
+    networks:
+      - backend_net
+    volumes:
+      - db_b2b_primary_data:/bitnami/postgresql
+    environment:
+      - POSTGRESQL_POSTGRES_PASSWORD=admin_b2b
+      - POSTGRESQL_USERNAME=b2b_user
+      - POSTGRESQL_PASSWORD=b2b_pass
+      - POSTGRESQL_DATABASE=b2b_db
+      - REPMGR_PASSWORD=repmgr_pass
+      - REPMGR_PRIMARY_HOST=db-b2b-primary
+      - REPMGR_PRIMARY_PORT=5432
+      - REPMGR_PARTNER_NODES=db-b2b-primary,db-b2b-replica
+      - REPMGR_NODE_NAME=db-b2b-primary-1
+      - REPMGR_NODE_NETWORK_NAME=db-b2b-primary
+      - REPMGR_NODE_ID=1
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+
+  # ─────────────────────────────────────────────
+  # BDD B2B REPLICA
+  # ─────────────────────────────────────────────
+  db-b2b-replica:
+    image: bitnamilegacy/postgresql-repmgr:16-debian-12
+    networks:
+      - backend_net
+    volumes:
+      - db_b2b_replica_data:/bitnami/postgresql
+    environment:
+      - POSTGRESQL_POSTGRES_PASSWORD=admin_b2b
+      - POSTGRESQL_USERNAME=b2b_user
+      - POSTGRESQL_PASSWORD=b2b_pass
+      - POSTGRESQL_DATABASE=b2b_db
+      - REPMGR_PASSWORD=repmgr_pass
+      - REPMGR_PRIMARY_HOST=db-b2b-primary
+      - REPMGR_PRIMARY_PORT=5432
+      - REPMGR_PARTNER_NODES=db-b2b-primary,db-b2b-replica
+      - REPMGR_NODE_NAME=db-b2b-replica-1
+      - REPMGR_NODE_NETWORK_NAME=db-b2b-replica
+      - REPMGR_NODE_ID=2
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == worker
+
+  # ─────────────────────────────────────────────
+  # BDD B2C PRIMARY
+  # ─────────────────────────────────────────────
+  db-b2c-primary:
+    image: bitnamilegacy/postgresql-repmgr:16-debian-12
+    networks:
+      - backend_net
+    volumes:
+      - db_b2c_primary_data:/bitnami/postgresql
+    environment:
+      - POSTGRESQL_POSTGRES_PASSWORD=admin_b2c
+      - POSTGRESQL_USERNAME=b2c_user
+      - POSTGRESQL_PASSWORD=b2c_pass
+      - POSTGRESQL_DATABASE=b2c_db
+      - REPMGR_PASSWORD=repmgr_pass
+      - REPMGR_PRIMARY_HOST=db-b2c-primary
+      - REPMGR_PRIMARY_PORT=5432
+      - REPMGR_PARTNER_NODES=db-b2c-primary,db-b2c-replica
+      - REPMGR_NODE_NAME=db-b2c-primary-1
+      - REPMGR_NODE_NETWORK_NAME=db-b2c-primary
+      - REPMGR_NODE_ID=1
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+
+  # ─────────────────────────────────────────────
+  # BDD B2C REPLICA
+  # ─────────────────────────────────────────────
+  db-b2c-replica:
+    image: bitnamilegacy/postgresql-repmgr:16-debian-12
+    networks:
+      - backend_net
+    volumes:
+      - db_b2c_replica_data:/bitnami/postgresql
+    environment:
+      - POSTGRESQL_POSTGRES_PASSWORD=admin_b2c
+      - POSTGRESQL_USERNAME=b2c_user
+      - POSTGRESQL_PASSWORD=b2c_pass
+      - POSTGRESQL_DATABASE=b2c_db
+      - REPMGR_PASSWORD=repmgr_pass
+      - REPMGR_PRIMARY_HOST=db-b2c-primary
+      - REPMGR_PRIMARY_PORT=5432
+      - REPMGR_PARTNER_NODES=db-b2c-primary,db-b2c-replica
+      - REPMGR_NODE_NAME=db-b2c-replica-1
+      - REPMGR_NODE_NETWORK_NAME=db-b2c-replica
+      - REPMGR_NODE_ID=2
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == worker
+
+  # ─────────────────────────────────────────────
+  # cADVISOR — collecte métriques de chaque conteneur
+  # mode: global = une instance sur CHAQUE nœud Swarm automatiquement
+  # ─────────────────────────────────────────────
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:latest
+    networks:
+      - backend_net
+    volumes:
+      - /:/rootfs:ro                          # système de fichiers racine
+      - /var/run:/var/run:ro                  # socket Docker
+      - /sys:/sys:ro                          # infos système
+      - /var/lib/docker/:/var/lib/docker:ro   # données Docker
+      - /dev/disk/:/dev/disk:ro               # métriques disque
+    deploy:
+      mode: global                            # ← un cAdvisor par nœud automatiquement
+      labels:
+        - "traefik.enable=false"              # pas exposé via Traefik
+
+  # ─────────────────────────────────────────────
+  # PROMETHEUS — stockage et scraping des métriques
+  # ─────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:latest
+    networks:
+      - backend_net
+    volumes:
+      - /root/swarm-projet/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--web.console.libraries=/usr/share/prometheus/console_libraries"
+      - "--web.console.templates=/usr/share/prometheus/consoles"
+      - "--storage.tsdb.retention.time=7d"    # garde 7 jours de métriques
+    ports:
+      - "9090:9090"
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      labels:
+        - "traefik.enable=false"
+
+  # ─────────────────────────────────────────────
+  # GRAFANA — visualisation des métriques
+  # ─────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:latest
+    networks:
+      - backend_net
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin123
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana_data:/var/lib/grafana           # persistance des dashboards
+      - /root/swarm-projet/grafana/provisioning:/etc/grafana/provisioning
+      - /root/swarm-projet/grafana/dashboards:/var/lib/grafana/dashboards
+    ports:
+      - "3001:3000"                             # port 3001 car back utilise 3000
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      labels:
+        - "traefik.enable=false"
